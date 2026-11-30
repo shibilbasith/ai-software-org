@@ -1,0 +1,547 @@
+{
+  "_about": "Model catalogue for the router. Prices are USD per million tokens, verified 2026-11-30 against provider pricing pages. 'quality' scores (0-10 per capability) are starting estimates: the router corrects them from observed outcomes (model_stats). Edit freely; disable a model with enabled=false. Multiple keys per provider: comma-separate them in the env var.",
+  "providers": {
+    "anthropic": {
+      "api_style": "anthropic",
+      "key_env": "ANTHROPIC_API_KEY"
+    },
+    "gemini": {
+      "api_style": "openai",
+      "key_env": "GEMINI_API_KEY",
+      "effort_param": true,
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+      "free_tier_key": false,
+      "notes": "Set free_tier_key true if your Gemini key is on the free tier: free-tier models are then priced at $0 and their rate limits are learned from 429s."
+    },
+    "deepseek": {
+      "api_style": "openai",
+      "key_env": "DEEPSEEK_API_KEY",
+      "base_url": "https://api.deepseek.com",
+      "extra_body": {
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "notes": "Thinking is disabled: in thinking mode DeepSeek requires reasoning_content from every earlier assistant turn, which turns written by other models cannot provide. Prices are peak rates; off-peak is half."
+    },
+    "groq": {
+      "api_style": "openai",
+      "key_env": "GROQ_API_KEY",
+      "base_url": "https://api.groq.com/openai/v1",
+      "effort_param": true,
+      "free_tier_key": false
+    },
+    "openrouter": {
+      "api_style": "openai",
+      "key_env": "OPENROUTER_API_KEY",
+      "base_url": "https://openrouter.ai/api/v1",
+      "extra_headers": {
+        "X-OpenRouter-Title": "AI Software Organisation"
+      },
+      "notes": ":free models allow 20 requests/min and 50/day (1,000/day once $10 of credits were ever bought)."
+    },
+    "cerebras": {
+      "api_style": "openai",
+      "key_env": "CEREBRAS_API_KEY",
+      "base_url": "https://api.cerebras.ai/v1",
+      "effort_param": true
+    }
+  },
+  "models": [
+    {
+      "id": "anthropic/claude-opus-5-5",
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "input_per_mtok": 4.0,
+      "output_per_mtok": 20.0,
+      "cached_input_per_mtok": 0.2,
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "free_tier": false,
+      "rpm": null,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 60,
+      "quality": {
+        "reasoning": 9.5,
+        "coding": 9.5,
+        "writing": 9.5,
+        "tool_use": 9.5
+      },
+      "enabled": true,
+      "notes": "Most capable default; refusal fallback enabled.",
+      "cache_write_per_mtok": 5.0,
+      "server_fallback": true
+    },
+    {
+      "id": "anthropic/claude-sonnet-5-5",
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "input_per_mtok": 2.0,
+      "output_per_mtok": 10.0,
+      "cached_input_per_mtok": 0.1,
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "free_tier": false,
+      "rpm": null,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 90,
+      "quality": {
+        "reasoning": 9.0,
+        "coding": 9.1,
+        "writing": 9.0,
+        "tool_use": 9.3
+      },
+      "enabled": true,
+      "notes": "",
+      "cache_write_per_mtok": 2.5,
+      "server_fallback": true
+    },
+    {
+      "id": "anthropic/claude-haiku-5-5",
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "input_per_mtok": 0.1,
+      "output_per_mtok": 0.5,
+      "cached_input_per_mtok": 0.01,
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "free_tier": false,
+      "rpm": null,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 200,
+      "quality": {
+        "reasoning": 7.6,
+        "coding": 7.6,
+        "writing": 7.8,
+        "tool_use": 8.2
+      },
+      "enabled": true,
+      "notes": "Prompts over 100K tokens cost $0.50/$2.50. No server-side refusal fallback.",
+      "cache_write_per_mtok": 0.125,
+      "long_context_over": 100000,
+      "long_input_per_mtok": 0.5,
+      "long_output_per_mtok": 2.5
+    },
+    {
+      "id": "gemini/gemini-4-carbon",
+      "provider": "gemini",
+      "model": "gemini-4-carbon",
+      "input_per_mtok": 4.0,
+      "output_per_mtok": 20.0,
+      "cached_input_per_mtok": 0.2,
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "free_tier": false,
+      "rpm": null,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 80,
+      "quality": {
+        "reasoning": 9.3,
+        "coding": 9.3,
+        "writing": 9.0,
+        "tool_use": 9.0
+      },
+      "enabled": true,
+      "notes": "Strongest Gemini; these prices apply from 2026-12-01 (half before). Not on the free tier."
+    },
+    {
+      "id": "gemini/gemini-4-hydrogen",
+      "provider": "gemini",
+      "model": "gemini-4-hydrogen",
+      "input_per_mtok": 1.5,
+      "output_per_mtok": 7.5,
+      "cached_input_per_mtok": 0.075,
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "free_tier": true,
+      "rpm": null,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 150,
+      "quality": {
+        "reasoning": 8.6,
+        "coding": 8.6,
+        "writing": 8.5,
+        "tool_use": 8.6
+      },
+      "enabled": true,
+      "notes": "Fast general-purpose Gemini 4 for coding and agents."
+    },
+    {
+      "id": "gemini/gemini-3.8-flash",
+      "provider": "gemini",
+      "model": "gemini-3.8-flash",
+      "input_per_mtok": 0.75,
+      "output_per_mtok": 3.75,
+      "cached_input_per_mtok": 0.075,
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "free_tier": true,
+      "rpm": null,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 220,
+      "quality": {
+        "reasoning": 8.0,
+        "coding": 8.1,
+        "writing": 8.0,
+        "tool_use": 8.2
+      },
+      "enabled": true,
+      "notes": "Price doubles on 2027-01-01 ($1.50/$7.50)."
+    },
+    {
+      "id": "gemini/gemini-3.1-flash-lite",
+      "provider": "gemini",
+      "model": "gemini-3.1-flash-lite",
+      "input_per_mtok": 0.25,
+      "output_per_mtok": 1.5,
+      "cached_input_per_mtok": 0.025,
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "free_tier": true,
+      "rpm": null,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 300,
+      "quality": {
+        "reasoning": 6.8,
+        "coding": 6.6,
+        "writing": 7.2,
+        "tool_use": 7.0
+      },
+      "enabled": true,
+      "notes": ""
+    },
+    {
+      "id": "deepseek/deepseek-v4-pro",
+      "provider": "deepseek",
+      "model": "deepseek-v4-pro",
+      "input_per_mtok": 1.32,
+      "output_per_mtok": 3.96,
+      "cached_input_per_mtok": 0.044,
+      "context_window": 1000000,
+      "max_output_tokens": 384000,
+      "free_tier": false,
+      "rpm": null,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 50,
+      "quality": {
+        "reasoning": 8.6,
+        "coding": 8.7,
+        "writing": 8.3,
+        "tool_use": 8.4
+      },
+      "enabled": true,
+      "notes": ""
+    },
+    {
+      "id": "deepseek/deepseek-flash",
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "input_per_mtok": 0.3,
+      "output_per_mtok": 1.2,
+      "cached_input_per_mtok": 0.006,
+      "context_window": 1000000,
+      "max_output_tokens": 384000,
+      "free_tier": false,
+      "rpm": null,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 70,
+      "quality": {
+        "reasoning": 7.8,
+        "coding": 8.0,
+        "writing": 7.6,
+        "tool_use": 8.0
+      },
+      "enabled": true,
+      "notes": ""
+    },
+    {
+      "id": "groq/gpt-oss-120b",
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "input_per_mtok": 0.15,
+      "output_per_mtok": 0.6,
+      "cached_input_per_mtok": 0.075,
+      "context_window": 131072,
+      "max_output_tokens": 65536,
+      "free_tier": true,
+      "rpm": 30,
+      "rpd": 1000,
+      "supports_tools": true,
+      "speed_tps": 500,
+      "quality": {
+        "reasoning": 7.6,
+        "coding": 7.5,
+        "writing": 7.2,
+        "tool_use": 7.6
+      },
+      "enabled": true,
+      "notes": "No parallel tool calls. Rate limits per Groq's plan table."
+    },
+    {
+      "id": "groq/gpt-oss-20b",
+      "provider": "groq",
+      "model": "openai/gpt-oss-20b",
+      "input_per_mtok": 0.075,
+      "output_per_mtok": 0.3,
+      "cached_input_per_mtok": 0.037,
+      "context_window": 131072,
+      "max_output_tokens": 65536,
+      "free_tier": true,
+      "rpm": 30,
+      "rpd": 1000,
+      "supports_tools": true,
+      "speed_tps": 1000,
+      "quality": {
+        "reasoning": 6.6,
+        "coding": 6.4,
+        "writing": 6.6,
+        "tool_use": 7.0
+      },
+      "enabled": true,
+      "notes": ""
+    },
+    {
+      "id": "groq/qwen3.8-27b",
+      "provider": "groq",
+      "model": "qwen/qwen3.8-27b",
+      "input_per_mtok": 0.8,
+      "output_per_mtok": 4.0,
+      "cached_input_per_mtok": null,
+      "context_window": 131072,
+      "max_output_tokens": 16384,
+      "free_tier": true,
+      "rpm": 30,
+      "rpd": 1000,
+      "supports_tools": true,
+      "speed_tps": 400,
+      "quality": {
+        "reasoning": 7.8,
+        "coding": 8.0,
+        "writing": 7.4,
+        "tool_use": 8.0
+      },
+      "enabled": true,
+      "notes": "Preview model; may be withdrawn at short notice."
+    },
+    {
+      "id": "openrouter/nemotron-3-ultra:free",
+      "provider": "openrouter",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "input_per_mtok": 0,
+      "output_per_mtok": 0,
+      "cached_input_per_mtok": null,
+      "context_window": 1000000,
+      "max_output_tokens": 65536,
+      "free_tier": true,
+      "rpm": 20,
+      "rpd": 50,
+      "supports_tools": true,
+      "speed_tps": 50,
+      "quality": {
+        "reasoning": 7.9,
+        "coding": 7.7,
+        "writing": 7.6,
+        "tool_use": 7.6
+      },
+      "enabled": true,
+      "notes": "",
+      "prompt_cache": false
+    },
+    {
+      "id": "openrouter/gemma-4-31b:free",
+      "provider": "openrouter",
+      "model": "google/gemma-4-31b-it:free",
+      "input_per_mtok": 0,
+      "output_per_mtok": 0,
+      "cached_input_per_mtok": null,
+      "context_window": 262144,
+      "max_output_tokens": 32768,
+      "free_tier": true,
+      "rpm": 20,
+      "rpd": 50,
+      "supports_tools": true,
+      "speed_tps": 60,
+      "quality": {
+        "reasoning": 7.0,
+        "coding": 6.8,
+        "writing": 7.2,
+        "tool_use": 7.0
+      },
+      "enabled": true,
+      "notes": "",
+      "prompt_cache": false
+    },
+    {
+      "id": "openrouter/ernie-5.5-flash:free",
+      "provider": "openrouter",
+      "model": "baidu/ernie-5.5-flash-preview:free",
+      "input_per_mtok": 0,
+      "output_per_mtok": 0,
+      "cached_input_per_mtok": null,
+      "context_window": 1024000,
+      "max_output_tokens": 65536,
+      "free_tier": true,
+      "rpm": 20,
+      "rpd": 50,
+      "supports_tools": true,
+      "speed_tps": 60,
+      "quality": {
+        "reasoning": 7.0,
+        "coding": 7.0,
+        "writing": 7.0,
+        "tool_use": 6.9
+      },
+      "enabled": true,
+      "notes": "Preview; may disappear.",
+      "prompt_cache": false
+    },
+    {
+      "id": "openrouter/free-router",
+      "provider": "openrouter",
+      "model": "openrouter/free",
+      "input_per_mtok": 0,
+      "output_per_mtok": 0,
+      "cached_input_per_mtok": null,
+      "context_window": 200000,
+      "max_output_tokens": 32768,
+      "free_tier": true,
+      "rpm": 20,
+      "rpd": 50,
+      "supports_tools": true,
+      "speed_tps": 40,
+      "quality": {
+        "reasoning": 6.0,
+        "coding": 6.0,
+        "writing": 6.2,
+        "tool_use": 6.5
+      },
+      "enabled": true,
+      "notes": "Random free model per request: last-resort fallback only.",
+      "prompt_cache": false
+    },
+    {
+      "id": "openrouter/glm-5.3-flash",
+      "provider": "openrouter",
+      "model": "z-ai/glm-5.3-flash",
+      "input_per_mtok": 0.105,
+      "output_per_mtok": 0.34,
+      "cached_input_per_mtok": 0.02,
+      "context_window": 1048576,
+      "max_output_tokens": 131072,
+      "free_tier": false,
+      "rpm": null,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 90,
+      "quality": {
+        "reasoning": 7.8,
+        "coding": 8.0,
+        "writing": 7.6,
+        "tool_use": 8.0
+      },
+      "enabled": true,
+      "notes": "List price; served by many providers, often quantized."
+    },
+    {
+      "id": "openrouter/minimax-m3.1-flash",
+      "provider": "openrouter",
+      "model": "minimax/minimax-m3.1-flash",
+      "input_per_mtok": 0.15,
+      "output_per_mtok": 0.6,
+      "cached_input_per_mtok": 0.015,
+      "context_window": 1048576,
+      "max_output_tokens": 131072,
+      "free_tier": false,
+      "rpm": null,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 90,
+      "quality": {
+        "reasoning": 7.6,
+        "coding": 7.7,
+        "writing": 7.5,
+        "tool_use": 7.6
+      },
+      "enabled": true,
+      "notes": ""
+    },
+    {
+      "id": "openrouter/qwen3-coder-next",
+      "provider": "openrouter",
+      "model": "qwen/qwen3-coder-next",
+      "input_per_mtok": 0.12,
+      "output_per_mtok": 0.8,
+      "cached_input_per_mtok": 0.07,
+      "context_window": 262144,
+      "max_output_tokens": 131072,
+      "free_tier": false,
+      "rpm": null,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 120,
+      "quality": {
+        "reasoning": 7.0,
+        "coding": 7.9,
+        "writing": 6.8,
+        "tool_use": 7.8
+      },
+      "enabled": true,
+      "notes": ""
+    },
+    {
+      "id": "cerebras/gpt-oss-120b",
+      "provider": "cerebras",
+      "model": "gpt-oss-120b",
+      "input_per_mtok": 0.35,
+      "output_per_mtok": 0.75,
+      "cached_input_per_mtok": null,
+      "context_window": 131072,
+      "max_output_tokens": 40960,
+      "free_tier": false,
+      "rpm": 1000,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 3000,
+      "quality": {
+        "reasoning": 7.6,
+        "coding": 7.5,
+        "writing": 7.2,
+        "tool_use": 7.4
+      },
+      "enabled": true,
+      "notes": "Very fast. Docs warn it may call tools that were not defined."
+    },
+    {
+      "id": "cerebras/qwen-3.8-27b",
+      "provider": "cerebras",
+      "model": "qwen-3.8-27b",
+      "input_per_mtok": 0.99,
+      "output_per_mtok": 1.49,
+      "cached_input_per_mtok": null,
+      "context_window": 131072,
+      "max_output_tokens": 40960,
+      "free_tier": false,
+      "rpm": 300,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 1850,
+      "quality": {
+        "reasoning": 7.8,
+        "coding": 8.0,
+        "writing": 7.4,
+        "tool_use": 8.0
+      },
+      "enabled": true,
+      "notes": ""
+    }
+  ]
+}

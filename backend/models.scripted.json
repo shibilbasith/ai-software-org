@@ -1,0 +1,80 @@
+{
+  "_about": "Catalogue for the keyless scripted mode and the test suite.",
+  "providers": {
+    "scripted": {
+      "api_style": "scripted",
+      "keyless": true
+    }
+  },
+  "models": [
+    {
+      "id": "scripted/free-small",
+      "provider": "scripted",
+      "model": "free-small",
+      "input_per_mtok": 0,
+      "output_per_mtok": 0,
+      "cached_input_per_mtok": null,
+      "context_window": 200000,
+      "max_output_tokens": 16000,
+      "free_tier": true,
+      "rpm": 200,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 400,
+      "quality": {
+        "reasoning": 6.5,
+        "coding": 6.5,
+        "writing": 6.5,
+        "tool_use": 7.0
+      },
+      "enabled": true,
+      "notes": "Free and weak: sometimes produces unusable turns, which exercises escalation."
+    },
+    {
+      "id": "scripted/cheap-mid",
+      "provider": "scripted",
+      "model": "cheap-mid",
+      "input_per_mtok": 0.2,
+      "output_per_mtok": 0.8,
+      "cached_input_per_mtok": 0.02,
+      "context_window": 1000000,
+      "max_output_tokens": 64000,
+      "free_tier": false,
+      "rpm": null,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 150,
+      "quality": {
+        "reasoning": 8.0,
+        "coding": 8.0,
+        "writing": 8.0,
+        "tool_use": 8.0
+      },
+      "enabled": true,
+      "notes": ""
+    },
+    {
+      "id": "scripted/premium",
+      "provider": "scripted",
+      "model": "premium",
+      "input_per_mtok": 4.0,
+      "output_per_mtok": 20.0,
+      "cached_input_per_mtok": 0.2,
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "free_tier": false,
+      "rpm": null,
+      "rpd": null,
+      "supports_tools": true,
+      "speed_tps": 60,
+      "quality": {
+        "reasoning": 9.5,
+        "coding": 9.5,
+        "writing": 9.5,
+        "tool_use": 9.5
+      },
+      "enabled": true,
+      "notes": ""
+    }
+  ]
+}
