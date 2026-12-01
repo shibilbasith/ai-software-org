@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     llm_mode: str = "claude"
 
     data_dir: Path = BACKEND_DIR / "data"
+    # Each new project's code goes in <projects_dir>/<project-name>/ (a normal folder on this
+    # machine) unless the New Project form names another folder.
+    projects_dir: Path = Path.home() / "AI-Projects"
 
     # Orchestration limits
     max_parallel_runs: int = 4          # agent runs executing at the same time
@@ -39,11 +42,15 @@ class Settings(BaseSettings):
     price_cache_write_per_mtok: float = 5.0
 
     command_timeout_s: int = 120
+    # Quick Build (prompt -> app in a folder, no organisation workflow)
+    quick_build_budget_usd: float = 3.0   # stop a build (incl. follow-ups) once it has cost this much
+    quick_build_parallel: int = 4         # builders running at the same time
     # Scripted mode only: seconds each scripted "model call" takes, so the demo
     # visibly works at human speed (0 in tests).
     scripted_delay_s: float = 0.0
-    # Where agents' commands run. "auto": the Docker sandbox if its image exists, else locally.
-    command_sandbox: str = "auto"         # auto | docker | local
+    # Where agents' commands run. "local" (default): directly on this machine, in the project
+    # folder. "docker": an isolated container (no network). "auto": docker if its image exists.
+    command_sandbox: str = "local"        # local | docker | auto
     sandbox_image: str = "ai-org-sandbox:latest"
 
     @property

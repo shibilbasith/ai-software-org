@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS projects (
     pause_reason TEXT NOT NULL DEFAULT '',
     budget_usd REAL NOT NULL,
     summary TEXT NOT NULL DEFAULT '',
+    workspace_dir TEXT NOT NULL DEFAULT '',   -- absolute path of the project's code folder
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     delivered_at TEXT
@@ -247,6 +248,12 @@ def close_thread_connection() -> None:
 def init() -> None:
     with _write_lock:
         conn().executescript(SCHEMA)
+        cols = {r[1] for r in conn().execute("PRAGMA table_info(projects)").fetchall()}
+        if "workspace_dir" not in cols:
+            conn().execute("ALTER TABLE projects ADD COLUMN workspace_dir TEXT NOT NULL DEFAULT ''")
+        # Projects from before folders were configurable live in <data>/workspaces/<id>.
+        conn().execute("UPDATE projects SET workspace_dir = ? || '/' || id WHERE workspace_dir = ''",
+                       (str(settings.workspaces_dir),))
         conn().commit()
 
 

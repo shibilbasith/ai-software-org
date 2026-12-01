@@ -4,7 +4,7 @@ Everything the administrator can do from the dashboard goes through here, and
 every action is written to the audit log as actor 'human'.
 """
 
-from . import db, memory, tasks, workflow
+from . import db, memory, tasks, workflow, workspace
 from .config import settings
 from .roles import BASE_PERMISSIONS, ROLES
 
@@ -47,11 +47,13 @@ def recover_interrupted_runs() -> int:
 # ---------------------------------------------------------------- projects
 
 def create_project(*, name: str, client_name: str, request: str, budget_usd: float | None = None,
-                   client_contact: str = "") -> dict:
+                   client_contact: str = "", directory: str = "") -> dict:
+    folder = workspace.choose_folder(name, directory)      # raises WorkspaceError before anything is written
+    folder.mkdir(parents=True, exist_ok=True)
     pid = db.next_id("P", 3)
     ts = db.now()
     db.insert("projects", {"id": pid, "name": name, "client_name": client_name, "client_contact": client_contact,
-                           "request": request, "status": "intake",
+                           "request": request, "status": "intake", "workspace_dir": str(folder),
                            "budget_usd": budget_usd or settings.default_budget_usd, "created_at": ts, "updated_at": ts})
     if not memory.search(client_name, pid, kind="client_info", limit=1):
         memory.write(project_id=pid, kind="client_info", title=f"Client: {client_name}",

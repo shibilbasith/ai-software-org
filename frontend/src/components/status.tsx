@@ -34,6 +34,9 @@ export function toneOf(status: string | null | undefined): Tone {
     case "intake":
     case "delivering":
     case "deploying":
+    case "queued":
+    case "building":
+    case "integrating":
       return "running";
     case "waiting":
     case "awaiting_client":
@@ -62,6 +65,7 @@ export function toneOf(status: string | null | undefined): Tone {
     case "ok":
     case "active":
     case "available":
+    case "done":
       return "done";
     case "cancelled":
     case "superseded":

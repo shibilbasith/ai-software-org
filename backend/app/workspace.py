@@ -1,13 +1,17 @@
-"""Per-project workspace: sandboxed file access, allowlisted commands, deployments.
+"""Per-project workspace: file access, allowlisted commands, deployments.
 
-Agents only ever touch paths inside their project's workspace. Commands run
-without a shell, with a scrubbed environment (no API keys), a timeout, and
-only from a small allowlist of test / compile / script runners.
+Each project's code lives in an ordinary folder on this machine, by default
+<PROJECTS_DIR>/<project-name>/ (chosen when the project is created). Agents only
+ever touch paths inside that folder. Commands run without a shell, with a
+scrubbed environment (no API keys), a timeout, and only from a small allowlist
+of test / compile / script runners; by default directly on this machine
+(COMMAND_SANDBOX=local), optionally in a Docker container.
 """
 
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -28,9 +32,45 @@ class WorkspaceError(Exception):
 
 
 def root(project_id: str) -> Path:
-    p = settings.workspaces_dir / project_id
+    """The project's code folder: the one chosen at creation, or (projects created before
+    folders were configurable) <data>/workspaces/<id>."""
+    from . import db
+    row = db.q1("SELECT workspace_dir FROM projects WHERE id = ?", (project_id,))
+    p = Path(row["workspace_dir"]) if row and row.get("workspace_dir") else settings.workspaces_dir / project_id
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def slug(name: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return s[:60] or "project"
+
+
+def choose_folder(name: str, requested: str = "") -> Path:
+    """Where a new project's code goes. A requested folder is used as given (it may already
+    hold code to work on); otherwise <projects_dir>/<slug>, numbered if that is taken."""
+    from .config import BACKEND_DIR
+    if requested.strip():
+        target = Path(requested.strip()).expanduser()
+        if not target.is_absolute():
+            target = settings.projects_dir.expanduser() / target
+    else:
+        base = settings.projects_dir.expanduser() / slug(name)
+        target, n = base, 2
+        while target.exists() and any(target.iterdir()):
+            target, n = base.with_name(f"{base.name}-{n}"), n + 1
+    target = target.resolve()
+    app_dir = BACKEND_DIR.parent.resolve()
+    home = Path.home().resolve()
+    forbidden = {Path("/"), home, *[Path(d) for d in ("/bin", "/boot", "/dev", "/etc", "/lib", "/proc", "/root",
+                                                     "/sbin", "/sys", "/usr", "/var")]}
+    if target in forbidden or any(target == f or f in target.parents for f in forbidden - {Path("/"), home}):
+        raise WorkspaceError(f"{target} is a system folder; choose a project folder instead")
+    if target == app_dir or app_dir in target.parents or target in app_dir.parents:
+        raise WorkspaceError(f"{target} would contain or be inside the AI organisation app itself; choose another folder")
+    if target.exists() and not target.is_dir():
+        raise WorkspaceError(f"{target} exists and is not a folder")
+    return target
 
 
 def resolve(project_id: str, rel: str) -> Path:
@@ -121,9 +161,11 @@ def _check_command(argv: list[str], cwd: Path) -> list[str]:
     if prog == "pytest":
         return [sys.executable, "-m", "pytest", *args]
     if prog == "node":
+        if args[:1] == ["--check"] and len(args) == 2 and args[1].endswith((".js", ".mjs", ".cjs")):
+            return [shutil.which("node") or "node", *args]
         if args and (args[0].endswith(".js") or args[0].endswith(".mjs") or args[0] == "--test"):
             return [shutil.which("node") or "node", *args]
-        raise WorkspaceError("node is allowed only as: node <file>.js or node --test")
+        raise WorkspaceError("node is allowed only as: node <file>.js, node --check <file>.js or node --test")
     if prog == "npm" and args[:1] == ["test"]:
         return [shutil.which("npm") or "npm", *args]
     if prog in ("ls", "wc", "grep", "head", "tail", "find", "diff"):
@@ -164,7 +206,9 @@ def sandbox_mode() -> str:
     return _sandbox_mode
 
 
-SECRET_PREFIXES = ("ANTHROPIC", "AWS", "GOOGLE", "GEMINI", "DEEPSEEK", "GROQ", "OPENROUTER", "CEREBRAS", "OPENAI")
+SECRET_PREFIXES = ("ANTHROPIC", "AWS", "GOOGLE", "GEMINI", "DEEPSEEK", "GROQ", "OPENROUTER", "CEREBRAS", "OPENAI",
+                   "NVIDIA", "MISTRAL", "COHERE", "CLOUDFLARE", "SAMBANOVA", "ZAI", "SILICONFLOW", "OLLAMA",
+                   "DEEPINFRA")
 
 
 def _run_in(base: Path, command: str, timeout: int | None, extra_env: dict | None = None) -> dict:
@@ -185,9 +229,12 @@ def _run_in(base: Path, command: str, timeout: int | None, extra_env: dict | Non
                 "-v", f"{base.resolve()}:/workspace:rw", "-w", "/workspace", *envs, settings.sandbox_image, *argv]
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     else:
+        # HOME points outside the project folder so tool caches don't litter the user's code.
+        home = settings.data_dir / "home"
+        home.mkdir(parents=True, exist_ok=True)
         env = {
             "PATH": f"{Path(sys.executable).parent}:/usr/local/bin:/usr/bin:/bin",
-            "HOME": str(base), "PYTHONPATH": str(base), "PYTHONDONTWRITEBYTECODE": "1",
+            "HOME": str(home), "PYTHONPATH": str(base), "PYTHONDONTWRITEBYTECODE": "1",
             "LANG": "C.UTF-8", "CI": "1", **user_env,
         }
     try:

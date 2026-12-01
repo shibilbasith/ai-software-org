@@ -45,6 +45,7 @@ export interface Overview {
 export interface Status {
   llm_mode: string;
   command_sandbox?: string;
+  projects_dir?: string;
   overview: Overview;
   models_available: number;
   models_total: number;
@@ -132,6 +133,7 @@ export interface Project {
   pause_reason: string;
   budget_usd: number;
   summary: string;
+  workspace_dir: string;
   created_at: string;
   updated_at: string;
   delivered_at: string | null;
@@ -406,7 +408,16 @@ export interface ModelStatus {
   available: boolean;
   status: string;
   keys: number;
+  keys_usable: number;
   observed: Record<string, { successes: number; failures: number }>;
+}
+
+export interface ProviderKeys {
+  provider: string;
+  key_env: string | null;
+  models: number;
+  enabled_models: number;
+  keys: { index: number; masked: string; state: string; calls_today: number; limited_models: Record<string, string> }[];
 }
 
 export interface RouterSummary {
@@ -551,6 +562,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 const get = <T>(p: string) => request<T>("GET", p);
 const post = <T>(p: string, b: unknown = {}) => request<T>("POST", p, b);
 const patch = <T>(p: string, b: unknown) => request<T>("PATCH", p, b);
+const del = <T>(p: string) => request<T>("DELETE", p);
 
 function qs(params: Record<string, string | number | undefined | null>) {
   const s = new URLSearchParams();
@@ -559,7 +571,46 @@ function qs(params: Record<string, string | number | undefined | null>) {
   return out ? `?${out}` : "";
 }
 
+export interface BuildSummary {
+  id: string;
+  name: string;
+  folder: string;
+  mode: "auto" | "single" | "parallel";
+  status: "queued" | "planning" | "building" | "integrating" | "done" | "failed" | "cancelled";
+  prompt: string;
+  summary: string;
+  error: string;
+  cost_usd: number;
+  rounds: number;
+  created_at: string;
+  updated_at: string;
+  finished_at: string | null;
+}
+
+export interface BuildEvent {
+  id: number;
+  ts: string;
+  worker: string;
+  kind: "request" | "plan" | "model" | "file" | "command" | "note" | "done" | "error";
+  text: string;
+}
+
+export interface BuildDetail extends BuildSummary {
+  build_plan: { app_name: string; stack: string; shared_spec: string; parts: { title: string; files: string[]; instructions: string }[] } | null;
+  files: { path: string; bytes: number }[];
+  preview_entry: string | null;
+  events: BuildEvent[];
+  models: { model_id: string; calls: number }[];
+}
+
 export const api = {
+  builds: () => get<BuildSummary[]>("/builds"),
+  build: (id: string) => get<BuildDetail>(`/builds/${encodeURIComponent(id)}`),
+  buildFile: (id: string, path: string) => get<{ path: string; content: string }>(`/builds/${encodeURIComponent(id)}/file${qs({ path })}`),
+  startBuild: (b: { prompt: string; name?: string; directory?: string; mode: string }) => post<BuildDetail>("/builds", b),
+  buildMessage: (id: string, prompt: string) => post<BuildDetail>(`/builds/${encodeURIComponent(id)}/messages`, { prompt }),
+  cancelBuild: (id: string) => post<{ ok: boolean }>(`/builds/${encodeURIComponent(id)}/cancel`),
+  deleteBuild: (id: string) => del<{ ok: boolean }>(`/builds/${encodeURIComponent(id)}`),
   status: () => get<Status>("/status"),
   live: () => get<Live>("/live"),
   agents: () => get<Agent[]>("/agents"),
@@ -572,7 +623,7 @@ export const api = {
 
   projects: () => get<ProjectListItem[]>("/projects"),
   project: (id: string) => get<ProjectDetail>(`/projects/${id}`),
-  createProject: (b: { name: string; client_name: string; request: string; budget_usd?: number | null; client_contact?: string }) =>
+  createProject: (b: { name: string; client_name: string; request: string; budget_usd?: number | null; client_contact?: string; directory?: string }) =>
     post<Project>("/projects", b),
   patchProject: (id: string, budget_usd: number) => patch<Project>(`/projects/${id}`, { budget_usd }),
   pauseProject: (id: string, reason: string) => post(`/projects/${id}/pause`, { reason }),
@@ -610,6 +661,7 @@ export const api = {
   performance: () => get<{ agents: Workload[] }>("/performance"),
 
   routerModels: () => get<ModelStatus[]>("/router/models"),
+  routerKeys: () => get<ProviderKeys[]>("/router/keys"),
   routerSummary: () => get<RouterSummary>("/router/summary"),
   routerCalls: (outcome?: string, limit = 200) => get<LlmCall[]>(`/router/calls${qs({ outcome, limit })}`),
   routerPreview: (kind: string, escalation: number, est_input_tokens: number) =>

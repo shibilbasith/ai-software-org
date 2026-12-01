@@ -14,7 +14,7 @@ import threading
 
 from . import db, memory, tasks, workflow, workspace
 from .config import settings
-from .llm import LLMError
+from .llm import LLMError, NoModelAvailable
 from .roles import ORG_CHARTER, ROLE_BY_ID, roster_text
 from .router import get_router
 from .tools import Ctx, execute, schemas_for
@@ -133,6 +133,54 @@ def _action_detail(inp: dict) -> str:
     return ""
 
 
+# ---------------------------------------------------------------- history compaction
+
+KEEP_RECENT_TURNS = 4     # newest exchanges sent in full
+COMPACT_STEP = 4          # the compaction boundary moves in steps, so cached prefixes stay valid between steps
+_OLD_RESULT_CHARS = 600
+_OLD_INPUT_CHARS = 300
+
+
+def _trim(text: str, limit: int, note: str) -> str:
+    return text if len(text) <= limit else f"{text[:limit]}\n…[{len(text) - limit} chars {note}]"
+
+
+def _compact_message(msg: dict) -> dict:
+    content = msg["content"]
+    if isinstance(content, str):
+        return {**msg, "content": _trim(content, 2000, "of older text omitted")}
+    out = []
+    for b in content:
+        b = dict(b)
+        if b.get("type") == "tool_use" and isinstance(b.get("input"), dict):
+            b["input"] = {k: (_trim(v, _OLD_INPUT_CHARS, "omitted: already applied, read_file for the current version")
+                              if isinstance(v, str) else v) for k, v in b["input"].items()}
+        elif b.get("type") == "tool_result":
+            c = b.get("content")
+            if isinstance(c, str):
+                b["content"] = _trim(c, _OLD_RESULT_CHARS, "of older output trimmed; re-read or re-run if needed")
+            elif isinstance(c, list):
+                b["content"] = [{**x, "text": _trim(x["text"], _OLD_RESULT_CHARS, "of older output trimmed")}
+                                if x.get("type") == "text" and isinstance(x.get("text"), str) else x for x in c]
+        elif b.get("type") == "text" and isinstance(b.get("text"), str):
+            b["text"] = _trim(b["text"], 2000, "of older text omitted")
+        out.append(b)
+    return {**msg, "content": out}
+
+
+def compact_history(messages: list[dict]) -> list[dict]:
+    """What the model sees: the opening context packet and the latest turns in full,
+    older turns with bulky file contents and tool output cut down. Every call keeps
+    its tool_use/tool_result pairing; the full history stays persisted on the run."""
+    older = len(messages) - 1 - 2 * KEEP_RECENT_TURNS
+    if older <= 0:
+        return messages
+    boundary = 1 + (older // (2 * COMPACT_STEP)) * (2 * COMPACT_STEP)
+    if boundary <= 1:
+        return messages
+    return [messages[0]] + [_compact_message(m) for m in messages[1:boundary]] + messages[boundary:]
+
+
 # ---------------------------------------------------------------- the loop
 
 def _save(run_id: str, **fields) -> None:
@@ -215,10 +263,19 @@ def run_task(task_id: str) -> None:
         t_now = tasks.get(task_id)
         _save(run_id, last_activity="thinking")       # live view: the agent is deciding its next step
         try:
-            resp = router.complete(system=system, tools=tool_schemas, messages=messages, kind=t["kind"],
+            resp = router.complete(system=system, tools=tool_schemas, messages=compact_history(messages),
+                                   kind=t["kind"],
                                    effort=agent["effort"], routing=routing,
                                    ctx={"run_id": run_id, "task_id": task_id, "project_id": p["id"],
                                         "agent": agent["id"], "escalation": t_now["escalation"]})
+        except NoModelAvailable as e:
+            # An outage (keys missing, every provider rate-limited), not a task problem:
+            # retrying or asking other agents to "resolve" it only fails the same way.
+            persist(status="failed", error=str(e)[:2000], ended_at=db.now())
+            db.audit(agent["id"], "run.fail", project_id=p["id"], task_id=task_id, mode="system", outcome="error",
+                     details=str(e)[:1000])
+            workflow.models_unavailable(tasks.get(task_id), str(e))
+            return
         except LLMError as e:
             persist(status="failed", error=str(e)[:2000], ended_at=db.now())
             db.audit(agent["id"], "run.fail", project_id=p["id"], task_id=task_id, mode="system", outcome="error",

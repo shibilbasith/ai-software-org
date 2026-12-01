@@ -98,6 +98,11 @@ function Header({ p }: { p: PD }) {
             {p.client_contact && ` · ${p.client_contact}`} · created {ago(p.created_at)}
             {p.delivered_at && ` · delivered ${dateTime(p.delivered_at)}`}
           </div>
+          {p.workspace_dir && (
+            <div className="mt-0.5 font-mono text-[11.5px] text-muted-foreground" title="The project's code folder on this machine">
+              {p.workspace_dir}
+            </div>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {p.paused ? (

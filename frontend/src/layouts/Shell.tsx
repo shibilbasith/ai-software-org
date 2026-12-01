@@ -11,6 +11,7 @@ import {
   Sun,
   SunMoon,
   Radio,
+  Zap,
 } from "lucide-react";
 import { Outlet, NavLink, useLocation } from "react-router";
 import { Suspense } from "react";
@@ -118,7 +119,7 @@ function OnlineCard() {
       </div>
       <div className="mt-1 text-[12px] text-muted-foreground">
         {dataUpdatedAt ? `Updated ${ago(new Date(dataUpdatedAt).toISOString())}` : "Connecting…"}
-        {data?.command_sandbox && <span> · sandbox {data.command_sandbox}</span>}
+        {data?.command_sandbox && <span> · commands run {data.command_sandbox === "docker" ? "in Docker" : "locally"}</span>}
       </div>
     </div>
   );
@@ -154,6 +155,7 @@ export default function Shell() {
         <nav className="mt-2 flex flex-1 flex-col gap-1 overflow-y-auto scrollbar-thin">
           <NavItem to="/" end icon={LayoutDashboard} label="Dashboard" />
           <NavItem to="/live" icon={Radio} label="Live team" badge={{ n: data?.running_tasks.length ?? 0, tone: "live" }} />
+          <NavItem to="/quick" icon={Zap} label="Quick build" />
           <NavItem to="/projects" icon={FolderKanban} label="Projects" badge={{ n: o?.ongoing_projects ?? 0, tone: "muted" }} />
           <NavItem to="/agents" icon={Bot} label="AI team" />
           <div className="mt-5 mb-1 px-3.5 text-[11.5px] font-medium tracking-wide text-muted-foreground/80">Needs you</div>

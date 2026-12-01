@@ -15,7 +15,7 @@ import re
 import threading
 import uuid
 
-from .llm import AuthFailed, Block, LLMResponse, RateLimited, Unavailable, Usage, price
+from .llm import AuthFailed, Block, LLMResponse, RateLimited, Unavailable, Usage, classify_rejection, price
 
 _once: set[str] = set()
 _once_lock = threading.Lock()
@@ -66,6 +66,13 @@ class ScriptedProvider:
             raise Unavailable("simulated outage")
         if fail == "auth":
             raise AuthFailed("simulated bad key")
+        if fail == "no_credit":
+            raise classify_rejection(402, '{"error":{"message":"Insufficient Balance"}}')
+        if fail == "afford" and max_tokens > 9000:
+            raise classify_rejection(402, "This request requires more credits, or fewer max_tokens. "
+                                          "You requested up to 16384 tokens, but can only afford 9420.")
+        if fail == "too_large":
+            raise classify_rejection(413, "Request too large ... tokens per minute (TPM): Limit 500, Requested 900")
         agent = user_tag.removeprefix("agent-")
         tool_names = {t["name"] for t in tools}
         if "submit_verdict" in tool_names:

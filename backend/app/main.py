@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import control, db, memory, tasks, workflow, workspace
+from . import control, db, memory, quickbuild, tasks, workflow, workspace
 from .config import BACKEND_DIR, settings
 from .router import get_router
 from .scheduler import scheduler
@@ -25,6 +25,7 @@ def boot(start_scheduler: bool = True) -> None:
     control.seed_agents()
     router = get_router()
     control.recover_interrupted_runs()
+    quickbuild.init()
     if start_scheduler:
         scheduler.start()
         threading.Thread(target=router.refresh_availability, daemon=True, name="model-discovery").start()
@@ -61,7 +62,8 @@ def _wrap(fn, *a, **kw):
 def status():
     r = get_router()
     models = r.status()
-    return {"llm_mode": settings.llm_mode, "command_sandbox": workspace.sandbox_mode(), "overview": control.overview(),
+    return {"llm_mode": settings.llm_mode, "command_sandbox": workspace.sandbox_mode(),
+            "projects_dir": str(settings.projects_dir.expanduser()), "overview": control.overview(),
             "models_available": sum(1 for m in models if m["available"]), "models_total": len(models),
             "providers_with_keys": sorted({m["provider"] for m in models if m["keys"]}),
             "running_tasks": scheduler.busy()}
@@ -240,11 +242,12 @@ class NewProject(BaseModel):
     request: str = Field(min_length=10)
     budget_usd: float | None = None
     client_contact: str = ""
+    directory: str = ""          # code folder; default <PROJECTS_DIR>/<project-name>
 
 
 @app.post("/api/projects")
 def new_project(body: NewProject):
-    return control.create_project(**body.model_dump())
+    return _wrap(control.create_project, **body.model_dump())
 
 
 def _completion(ts: list[dict]) -> float:
@@ -543,6 +546,96 @@ def activity():
     return {"running": live, "recent": db.q("SELECT * FROM audit_log ORDER BY id DESC LIMIT 80"), "errors": errors}
 
 
+# ---------------------------------------------------------------- quick build
+
+class NewBuild(BaseModel):
+    prompt: str = Field(min_length=5)
+    name: str = ""
+    directory: str = ""
+    mode: str = "auto"            # auto | single | parallel
+
+
+class BuildMessage(BaseModel):
+    prompt: str = Field(min_length=2)
+
+
+def _qb(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except (quickbuild.BuildError, workspace.WorkspaceError) as e:
+        raise HTTPException(400, str(e))
+
+
+def _need_build(bid: str) -> dict:
+    return quickbuild.get(bid) or _404("build")
+
+
+@app.get("/api/builds")
+def builds():
+    return quickbuild.listing()
+
+
+@app.post("/api/builds")
+def new_build(body: NewBuild):
+    return _qb(quickbuild.start, **body.model_dump())
+
+
+@app.get("/api/builds/{bid}")
+def build_detail(bid: str, after: int = 0):
+    b = _need_build(bid)
+    folder = Path(b["folder"])
+    fs = quickbuild.files(folder)
+    entry = next((f["path"] for f in fs if f["path"] == "index.html"), None) or \
+        next((f["path"] for f in fs if f["path"].endswith("/index.html")), None) or \
+        next((f["path"] for f in fs if f["path"].endswith(".html")), None)
+    calls = db.q("SELECT model_id, COUNT(*) AS calls FROM llm_calls WHERE project_id = ? AND outcome = 'ok' "
+                 "GROUP BY model_id ORDER BY calls DESC", (bid,))
+    return {**b, "files": fs, "preview_entry": entry, "events": quickbuild.events(bid, after), "models": calls}
+
+
+@app.post("/api/builds/{bid}/messages")
+def build_message(bid: str, body: BuildMessage):
+    _need_build(bid)
+    return _qb(quickbuild.follow_up, bid, body.prompt)
+
+
+@app.post("/api/builds/{bid}/cancel")
+def build_cancel(bid: str):
+    _need_build(bid)
+    quickbuild.cancel(bid)
+    return {"ok": True}
+
+
+@app.delete("/api/builds/{bid}")
+def build_delete(bid: str):
+    _need_build(bid)
+    _qb(quickbuild.delete, bid)
+    return {"ok": True}
+
+
+@app.get("/api/builds/{bid}/file")
+def build_file(bid: str, path: str):
+    b = _need_build(bid)
+    p = _qb(quickbuild.resolve, Path(b["folder"]), path)
+    if not p.is_file():
+        _404("file")
+    if p.stat().st_size > workspace.MAX_FILE_BYTES:
+        raise HTTPException(400, "file too large to show")
+    return {"path": path, "content": p.read_bytes().decode("utf-8", errors="replace")}
+
+
+@app.get("/api/builds/{bid}/preview/{path:path}")
+def build_preview(bid: str, path: str = ""):
+    """Serve the build's folder so the dashboard can show the site live in a frame."""
+    b = _need_build(bid)
+    p = _qb(quickbuild.resolve, Path(b["folder"]), path or "index.html")
+    if p.is_dir():
+        p = p / "index.html"
+    if not p.is_file():
+        _404("file")
+    return FileResponse(p, headers={"Cache-Control": "no-store"})
+
+
 # ---------------------------------------------------------------- model router
 
 @app.get("/api/router/models")
@@ -564,9 +657,17 @@ def put_catalog(body: dict):
     return {"ok": True}
 
 
+@app.get("/api/router/keys")
+def router_keys():
+    """Per provider, per API key (account): health and today's calls. Keys are masked."""
+    return get_router().key_status()
+
+
 @app.post("/api/router/refresh")
 def router_refresh():
-    return get_router().refresh_availability()
+    r = get_router()
+    r.reload()                      # re-read backend/.env so newly added API keys take effect
+    return r.refresh_availability()
 
 
 @app.get("/api/router/preview")

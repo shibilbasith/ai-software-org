@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { LIVE, SLOW, useStatus } from "@/hooks/queries";
 import { useAction } from "@/hooks/useAction";
-import { api, type ModelStatus } from "@/lib/api";
+import { api, type ModelStatus, type ProviderKeys } from "@/lib/api";
 import { ago, compact, dateTime, num, pct, usd } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
@@ -33,10 +33,10 @@ function HowItWorks() {
         <ul className="list-disc pl-4 text-muted-foreground">
           <li>no reliable tool calling, or context window too small</li>
           <li>capability below the task kind's minimum</li>
-          <li>no API key, out of rate-limit headroom, or cooling down after failures</li>
+          <li>no API key, every key out of rate-limit headroom, or cooling down after failures</li>
           <li>missing from the provider's live model list</li>
         </ul>
-        <p className="mt-1 text-muted-foreground">Provider failures fall through to the next-ranked candidate immediately; rate limits put the key or model on exponential cooldown, rejected keys are disabled.</p>
+        <p className="mt-1 text-muted-foreground">Provider failures fall through to the next-ranked candidate immediately; with several keys (accounts) per provider, limits count per key, each call goes to the least-used key, and a key that hits its quota or runs out of credit is skipped while the others carry on.</p>
       </div>
       <div>
         <div className="mb-1 font-medium">Escalation raises the bar</div>
@@ -123,7 +123,7 @@ function CatalogRow({ m }: { m: ModelStatus }) {
         {m.keys ? (
           <span className="inline-flex items-center gap-0.5">
             <KeyRound className="size-3 text-muted-foreground" />
-            {m.keys}
+            {m.keys > 1 ? `${m.keys_usable}/${m.keys}` : m.keys}
           </span>
         ) : (
           <span className="text-muted-foreground">0</span>
@@ -427,6 +427,70 @@ function Calls() {
   );
 }
 
+function keyTone(state: string) {
+  return state === "ok" ? "done" : state === "rejected" ? "blocked" : "waiting";
+}
+
+function Keys() {
+  const q = useQuery({ queryKey: ["router", "keys"], queryFn: api.routerKeys, refetchInterval: SLOW });
+  return (
+    <Panel
+      title="API keys"
+      count={q.data?.reduce((n, p) => n + p.keys.length, 0)}
+      description="One key per account. Add more in backend/.env (comma-separated, or NAME_2, NAME_3 …) and press Refresh availability; limits are tracked per key."
+    >
+      <QueryView q={q} empty={<EmptyState title="No providers configured" />}>
+        {(ps: ProviderKeys[]) => (
+          <div className="overflow-x-auto">
+            <table className="w-full text-[12.5px]">
+              <thead className="text-left text-[11px] text-muted-foreground">
+                <tr>
+                  <th className="px-3 py-1.5 font-medium">Provider</th>
+                  <th className="px-3 py-1.5 font-medium">Env variable</th>
+                  <th className="px-3 py-1.5 text-right font-medium">Models on</th>
+                  <th className="px-3 py-1.5 font-medium">Keys</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y">
+                {ps.map((p) => (
+                  <tr key={p.provider} className={cn("align-top", !p.keys.length && "bg-muted/30")}>
+                    <td className="px-3 py-1.5 font-mono font-medium">{p.provider}</td>
+                    <td className="px-3 py-1.5 font-mono text-[11.5px] text-muted-foreground">{p.key_env}</td>
+                    <td className="px-3 py-1.5 text-right tabular">
+                      {p.enabled_models}/{p.models}
+                    </td>
+                    <td className="px-3 py-1.5">
+                      {p.keys.length ? (
+                        <div className="flex flex-wrap gap-1">
+                          {p.keys.map((k) => {
+                            const limited = Object.entries(k.limited_models);
+                            return (
+                              <Pill
+                                key={k.index}
+                                tone={keyTone(k.state)}
+                                title={limited.length ? limited.map(([m, why]) => `${m}: ${why}`).join("\n") : undefined}
+                              >
+                                <KeyRound className="size-3" /> #{k.index} <span className="font-mono">{k.masked}</span> · {k.state} · {k.calls_today} today
+                                {k.state === "ok" && limited.length > 0 && ` · ${limited.length} limited`}
+                              </Pill>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <span className="text-muted-foreground">no key</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </QueryView>
+    </Panel>
+  );
+}
+
 function Totals() {
   const s = useQuery({ queryKey: ["router", "summary"], queryFn: api.routerSummary, refetchInterval: SLOW });
   const st = useStatus();
@@ -463,6 +527,7 @@ export default function ModelRouter() {
       <div className="flex flex-col gap-4">
         <Totals />
         <HowItWorks />
+        <Keys />
         <Catalog />
         <div className="grid gap-4 2xl:grid-cols-2">
           <Preview />

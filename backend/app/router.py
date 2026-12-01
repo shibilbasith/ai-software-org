@@ -28,21 +28,31 @@ Quality feedback raises the requirement ("escalation"):
 Provider failures fall through to the next-ranked candidate immediately:
 rate limits and outages put the key or model on an exponential cooldown, a
 rejected key is disabled, and multiple keys per provider are rotated.
+
+Multiple keys (one per account) multiply a provider's free quota. Every limit
+is tracked per (model, key): a model's rpm/rpd apply to each key separately,
+each call goes to the key that has used the model least today, and a key that
+hits its quota, runs out of credit or may not use a model is set aside for that
+model while the provider's other keys carry on.
 """
 
+import hashlib
 import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from collections import defaultdict, deque
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import db
 from .config import BACKEND_DIR, settings
 from .llm import (AnthropicProvider, AuthFailed, LLMError, LLMResponse, ModelRejected, NoModelAvailable,
-                  OpenAICompatProvider, RateLimited, Unavailable, Usage, price)
+                  OpenAICompatProvider, OutOfCredit, RateLimited, TooLarge, Unavailable, Usage,
+                  price)
 
 log = logging.getLogger(__name__)
 
@@ -73,13 +83,37 @@ DEFAULT_REQUIREMENTS: dict[str, tuple[str, float, float, int]] = {
     "info_request": ("writing", 6.0, 1, 1200),
     "capacity_review": ("writing", 5.0, 1, 1200),
     "judge": ("reasoning", 7.5, 2, 800),
+    "quick_plan": ("reasoning", 7.5, 2, 2500),      # Quick Build: split a small app into parallel parts
+    "quick_build": ("coding", 7.0, 2, 5000),        # Quick Build: write files directly
     "other": ("reasoning", 7.0, 2, 2500),
 }
 MIN_TOOL_USE = 6.5          # every agent turn is a tool-calling turn
 ESCALATION_STEP = 0.7       # capability points added per escalation level
 PRIOR_WEIGHT = 6.0          # pseudo-observations behind the capability prior
 TIME_VALUE_PER_S = 0.0002   # $ per second of waiting
+FAST_KINDS_TIME_VALUE = {"quick_plan": 0.001, "quick_build": 0.001}   # Quick Build favours fast models
+OUTPUT_TOKEN_CAP = 16384    # max_tokens per turn: replies average ~2k; some providers reserve credit for the whole cap
+NO_CREDIT_PAUSE_S = 3600    # skip a key's paid models this long after it reports no credit (Refresh clears it)
+QUOTA_PAUSE_S = 3600        # skip a (model, key) this long after its period quota is used up
+FORBIDDEN_PAUSE_S = 6 * 3600  # skip a (model, key) this long after a 403 for that model
 TOP_SCORE = 10.0
+
+
+def split_keys(raw: str) -> list[str]:
+    """One env value may hold several keys separated by commas, semicolons or whitespace."""
+    return [k for k in re.split(r"[,;\s]+", raw or "") if k]
+
+
+def keys_from_env(env: dict[str, str], var: str) -> list[str]:
+    """Keys from VAR plus VAR_2, VAR_3 ... (any numeric suffix), duplicates removed, in order."""
+    names = [var] + sorted((k for k in env if re.fullmatch(re.escape(var) + r"_\d+", k)),
+                           key=lambda k: int(k.rsplit("_", 1)[1]))
+    out: list[str] = []
+    for n in names:
+        for k in split_keys(env.get(n, "")):
+            if k not in out:
+                out.append(k)
+    return out
 
 
 def _load_env_file() -> dict[str, str]:
@@ -109,6 +143,7 @@ CREATE TABLE IF NOT EXISTS llm_calls (
     error TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_llm_calls_model ON llm_calls(model_id, ts);
+-- key_fp (which account served the call) is added by migration in Router.__init__
 CREATE TABLE IF NOT EXISTS model_stats (
     model_id TEXT NOT NULL, dimension TEXT NOT NULL,
     successes REAL NOT NULL DEFAULT 0, failures REAL NOT NULL DEFAULT 0,
@@ -121,22 +156,39 @@ class Router:
     def __init__(self, catalog_path: Path = CATALOG_PATH, env: dict[str, str] | None = None):
         self.catalog_path = catalog_path
         self.lock = threading.RLock()
-        self.cooldown_until: dict[str, float] = {}       # model id or key fingerprint -> monotonic time
+        self.cooldown_until: dict[str, float] = {}       # model id, key fp or "model|fp" -> monotonic time
+        self.cooldown_why: dict[str, str] = {}
         self.consecutive_failures: dict[str, int] = defaultdict(int)
         self.disabled_keys: set[str] = set()
-        self.recent_calls: dict[str, deque] = defaultdict(deque)
+        self.recent_calls: dict[str, deque] = defaultdict(deque)   # "model|fp" -> call times (last minute)
         self.live_models: dict[str, set[str] | None] = {}  # provider -> ids from GET /models
         self._providers: dict[tuple[str, str], object] = {}
         self._key_cursor: dict[str, int] = defaultdict(int)
         self._env_override = env
+        self.no_credit_until: dict[str, float] = {}       # key fp -> monotonic time: paid models skipped on that key
+        self.input_caps: dict[str, int] = {}              # model id -> largest prompt it accepted (learned from 413s)
+        self.observed_tps: dict[str, float] = {}         # model id -> measured output tokens per wall-clock second
+        self._day = ""
+        self._day_counts: dict[str, int] = defaultdict(int)  # "model|fp" -> calls today
         self.reload()
         with db.tx() as c:
             c.executescript(ROUTER_SCHEMA)
+            cols = {r[1] for r in c.execute("PRAGMA table_info(llm_calls)").fetchall()}
+            if "key_fp" not in cols:
+                c.execute("ALTER TABLE llm_calls ADD COLUMN key_fp TEXT NOT NULL DEFAULT ''")
+            c.execute("CREATE INDEX IF NOT EXISTS ix_llm_calls_key ON llm_calls(key_fp, ts)")
+        # Real speed (including queueing and prompt processing) from recent successful calls.
+        for r in db.q("SELECT model_id, SUM(output_tokens) AS o, SUM(latency_ms) AS ms FROM (SELECT model_id, "
+                      "output_tokens, latency_ms FROM llm_calls WHERE outcome IN ('ok', 'bad_output') AND "
+                      "output_tokens >= 200 AND latency_ms > 0 ORDER BY id DESC LIMIT 2000) GROUP BY model_id"):
+            if r["ms"]:
+                self.observed_tps[r["model_id"]] = r["o"] / (r["ms"] / 1000)
 
     # ------------------------------------------------------------ catalogue & keys
 
     def reload(self) -> None:
         with self.lock:
+            self.no_credit_until = {}
             data = json.loads(self.catalog_path.read_text())
             self.providers_cfg: dict = data["providers"]
             self.models: list[dict] = data["models"]
@@ -145,10 +197,10 @@ class Router:
                 req[k] = (v["dimension"], float(v["min_quality"]), float(v["importance"]), int(v["est_output_tokens"]))
             self.requirements = req
             env = dict(self._env_override) if self._env_override is not None else {**_load_env_file(), **os.environ}
+            self.env = env
             self.keys: dict[str, list[str]] = {}
             for name, p in self.providers_cfg.items():
-                raw = env.get(p.get("key_env", ""), "") if p.get("key_env") else ""
-                keys = [k.strip() for k in raw.split(",") if k.strip()]
+                keys = keys_from_env(env, p["key_env"]) if p.get("key_env") else []
                 if p.get("api_style") == "scripted" or p.get("keyless"):
                     keys = keys or ["-"]
                 self.keys[name] = keys
@@ -169,24 +221,44 @@ class Router:
         e["free_key"] = bool(p.get("free_tier_key") and m.get("free_tier"))
         return e
 
-    def _usable_keys(self, provider: str, model_id: str | None = None) -> list[str]:
-        """Keys not rejected and not cooling down. Rate limits are tracked per
-        (model, key) because providers limit each model separately."""
+    def _key_block(self, provider: str, key: str, m: dict | None = None) -> str:
+        """Why this key cannot serve model `m` right now ('' when it can). Every limit is
+        per (model, key): each account has its own quota for each model."""
         now = time.monotonic()
-        out = []
-        for k in self.keys.get(provider, []):
-            fp = _fp(provider, k)
-            if fp in self.disabled_keys or self.cooldown_until.get(fp, 0) > now:
-                continue
-            if model_id and self.cooldown_until.get(f"{model_id}|{fp}", 0) > now:
-                continue
-            out.append(k)
-        return out
+        fp = _fp(provider, key)
+        if fp in self.disabled_keys:
+            return "key rejected"
+        if self.cooldown_until.get(fp, 0) > now:
+            return self.cooldown_why.get(fp, "key cooling down")
+        if m is None:
+            return ""
+        mk = f"{m['id']}|{fp}"
+        if self.cooldown_until.get(mk, 0) > now:
+            return self.cooldown_why.get(mk, "rate-limited")
+        if not m.get("free_tier") and self.no_credit_until.get(fp, 0) > now:
+            return "out of credit"
+        if m.get("rpm") and self._calls_last_minute(mk) >= m["rpm"]:
+            return "at requests-per-minute limit"
+        if m.get("rpd") and self._calls_today(mk) >= m["rpd"]:
+            return "at requests-per-day limit"
+        return ""
+
+    def _usable_keys(self, provider: str, model: dict | str | None = None) -> list[str]:
+        m = self.entry(model) if isinstance(model, str) else model
+        return [k for k in self.keys.get(provider, []) if not self._key_block(provider, k, m)]
 
     def _client(self, m: dict, key: str):
         ck = (m["id"], key)
         if ck not in self._providers:
             e = self._entry_full(m)
+            if "{account_id}" in e.get("base_url", ""):
+                # Per-account URL (Cloudflare): the key is "ACCOUNT_ID:TOKEN", or just the token
+                # with the account id in <KEY_ENV prefix>_ACCOUNT_ID.
+                acct, _, tok = key.rpartition(":")
+                if not acct:
+                    acct = self.env.get(e.get("account_id_env", ""), "")
+                e["base_url"] = e["base_url"].replace("{account_id}", acct)
+                key = tok
             style = e.get("api_style")
             if style == "anthropic":
                 self._providers[ck] = AnthropicProvider(e, "" if key == "-" else key)
@@ -208,7 +280,8 @@ class Router:
             m = next((x for x in self.models if x["provider"] == name), None)
             if not m:
                 continue
-            client = self._client(m, self.keys[name][0])
+            keys = self._usable_keys(name) or self.keys[name]
+            client = self._client(m, keys[0])
             ids = client.list_models()
             self.live_models[name] = ids
             report[name] = "unknown (listing failed)" if ids is None else f"{len(ids)} models listed"
@@ -221,29 +294,45 @@ class Router:
             return False, "disabled in catalogue"
         if not self.keys.get(m["provider"]):
             return False, f"no API key ({self.providers_cfg[m['provider']].get('key_env')})"
-        if not self._usable_keys(m["provider"], m["id"]):
-            return False, "all keys rate-limited or rejected"
         live = self.live_models.get(m["provider"])
         if live is not None and m["model"] not in live:
             return False, "not in provider's live model list"
         cd = self.cooldown_until.get(m["id"], 0) - time.monotonic()
         if cd > 0:
             return False, f"cooling down {int(cd)}s after failures"
-        if m.get("rpm") and self._calls_last_minute(m["id"]) >= m["rpm"]:
-            return False, "at requests-per-minute limit"
-        if m.get("rpd") and self._calls_today(m["id"]) >= m["rpd"]:
-            return False, "at requests-per-day limit"
-        return True, "available"
+        keys = self.keys[m["provider"]]
+        blocks = [self._key_block(m["provider"], k, m) for k in keys]
+        free = sum(1 for b in blocks if not b)
+        if not free:
+            reasons = sorted(set(blocks))
+            if reasons == ["out of credit"]:
+                return False, "account out of credit on every key (top up, then press Refresh)"
+            return False, f"all {len(keys)} key(s) unavailable: {', '.join(reasons)}"
+        return True, "available" if len(keys) == 1 else f"available on {free}/{len(keys)} keys"
 
-    def _calls_last_minute(self, model_id: str) -> int:
-        dq = self.recent_calls[model_id]
+    def _calls_last_minute(self, mk: str) -> int:
+        dq = self.recent_calls[mk]
         cutoff = time.monotonic() - 60
         while dq and dq[0] < cutoff:
             dq.popleft()
         return len(dq)
 
-    def _calls_today(self, model_id: str) -> int:
-        return db.scalar("SELECT COUNT(*) FROM llm_calls WHERE model_id = ? AND ts >= date('now')", (model_id,)) or 0
+    def _roll_day(self) -> None:
+        """Per-(model, key) call counts for today (UTC, matching the stored timestamps)."""
+        today = db.scalar("SELECT date('now')")
+        if today == self._day:
+            return
+        self._day = today
+        self._day_counts = defaultdict(int)
+        for r in db.q("SELECT model_id, key_fp, COUNT(*) AS n FROM llm_calls WHERE ts >= ? "
+                      "GROUP BY model_id, key_fp", (today,)):
+            self._day_counts[f"{r['model_id']}|{r['key_fp']}"] = r["n"]
+
+    def _calls_today(self, mk: str) -> int:
+        with self.lock:
+            if self._day != datetime.now(timezone.utc).date().isoformat():
+                self._roll_day()
+            return self._day_counts.get(mk, 0)
 
     def stats(self, model_id: str, dim: str) -> tuple[float, float]:
         r = db.q1("SELECT successes, failures FROM model_stats WHERE model_id = ? AND dimension = ?", (model_id, dim))
@@ -281,6 +370,10 @@ class Router:
             if not m.get("supports_tools", True) or (m.get("quality") or {}).get("tool_use", 0) < MIN_TOOL_USE:
                 rows.append({**base, "eligible": False, "why": "tool calling not reliable enough"})
                 continue
+            cap = self.input_caps.get(m["id"])
+            if cap and est_input_tokens > cap * 0.9:
+                rows.append({**base, "eligible": False, "why": f"request too large for this account's limit ({cap} tokens)"})
+                continue
             if est_input_tokens + est_out > m.get("context_window", 0) * 0.9:
                 rows.append({**base, "eligible": False, "why": "context window too small"})
                 continue
@@ -317,7 +410,8 @@ class Router:
             p = (prior * PRIOR_WEIGHT + s) / (PRIOR_WEIGHT + s + f)
             cache_frac = 0.7 if (sticky == m["id"] and m.get("prompt_cache", True)) else 0.0
             cost = turn_cost(m, cache_frac)
-            latency = est_out / max(m.get("speed_tps", 60), 1) * TIME_VALUE_PER_S
+            speed = self.observed_tps.get(m["id"]) or m.get("speed_tps", 60)
+            latency = est_out / max(speed, 1) * FAST_KINDS_TIME_VALUE.get(kind, TIME_VALUE_PER_S)
             r.update(p_success=round(p, 3), est_cost=round(cost, 5), latency_cost=round(latency, 5),
                      score=cost + (1 - p) * penalty + latency, relaxed=relaxed)
         meets.sort(key=lambda r: r["score"])
@@ -338,6 +432,7 @@ class Router:
         tried: set[str] = set()
         last_err: Exception | None = None
         avoid = set(routing.get("avoid") or [])   # e.g. the judge prefers a model other than the author
+        out_cap: dict[str, int] = {}               # model id -> reduced max_tokens it can still afford
         for _ in range(8):
             ranked = []
             if avoid:
@@ -366,27 +461,62 @@ class Router:
             if key is None:
                 tried.add(m["id"])
                 continue
-            self.recent_calls[m["id"]].append(time.monotonic())
+            fp = _fp(m["provider"], key)
+            mk = f"{m['id']}|{fp}"
+            self.recent_calls[mk].append(time.monotonic())
+            ctx = {**ctx, "_key_fp": fp}
+
+            def next_key_or_give_up() -> None:
+                # The failure was this key's: another key for the same model may still work.
+                if not self._usable_keys(m["provider"], m):
+                    tried.add(m["id"])
+
             try:
                 resp = self._client(m, key).complete(
                     system=system, tools=tools, messages=messages, effort=effort,
-                    max_tokens=min(64000, m.get("max_output_tokens") or 64000),
+                    max_tokens=out_cap.get(m["id"]) or min(OUTPUT_TOKEN_CAP, m.get("max_output_tokens") or OUTPUT_TOKEN_CAP),
                     user_tag=f"agent-{ctx.get('agent', 'org')}")
             except RateLimited as e:
-                self._cool(f"{m['id']}|{_fp(m['provider'], key)}", e.retry_after or 20)
+                if e.quota:
+                    self._pause(mk, QUOTA_PAUSE_S, "quota used up")
+                else:
+                    self._cool(mk, e.retry_after or 20, "rate-limited")
                 self._log_call(m, ctx, kind, "rate_limited", reason, str(e))
-                if not self._usable_keys(m["provider"], m["id"]):
-                    tried.add(m["id"])      # otherwise another key for this model may still work
+                next_key_or_give_up()
                 last_err = e
                 continue
             except AuthFailed as e:
-                self.disabled_keys.add(_fp(m["provider"], key))
+                if e.status == 403:
+                    self._pause(mk, FORBIDDEN_PAUSE_S, "key not allowed to use this model")
+                else:
+                    self.disabled_keys.add(fp)
                 self._log_call(m, ctx, kind, "auth_failed", reason, str(e))
+                next_key_or_give_up()
                 last_err = e
                 continue
             except Unavailable as e:
                 self._cool(m["id"], 30)
                 self._log_call(m, ctx, kind, "unavailable", reason, str(e))
+                tried.add(m["id"])
+                last_err = e
+                continue
+            except OutOfCredit as e:
+                self._log_call(m, ctx, kind, "rejected", reason, str(e))
+                last_err = e
+                if e.affordable and e.affordable >= 4096 and m["id"] not in out_cap:
+                    out_cap[m["id"]] = int(e.affordable * 0.9)   # retry once asking for less output
+                    continue
+                if m.get("free_tier"):
+                    # Even a free model refused for lack of credit: the account itself is
+                    # blocked (e.g. needs a payment method), so skip the key for every model.
+                    self._pause(fp, QUOTA_PAUSE_S, "account needs credit or a payment method")
+                else:
+                    self.no_credit_until[fp] = time.monotonic() + NO_CREDIT_PAUSE_S
+                next_key_or_give_up()
+                continue
+            except TooLarge as e:
+                self._log_call(m, ctx, kind, "rejected", reason, str(e))
+                self.input_caps[m["id"]] = min(e.limit or est_in, est_in - 1)
                 tried.add(m["id"])
                 last_err = e
                 continue
@@ -399,7 +529,8 @@ class Router:
                 last_err = e
                 continue
             self.consecutive_failures[m["id"]] = 0
-            resp.selection_reason = reason
+            self.consecutive_failures[mk] = 0
+            resp.selection_reason = reason + self._key_label(m["provider"], key)
             routing["sticky"] = m["id"]
             routing.setdefault("models_used", [])
             if m["id"] not in routing["models_used"]:
@@ -424,16 +555,29 @@ class Router:
                  mode="system", details=f"{model_id} produced bad output ({what}); run floor now {routing['floor']}")
 
     def _next_key(self, provider: str, model_id: str) -> str | None:
+        """The usable key that has served this model least today, so every account's
+        free quota is drawn down evenly; ties rotate."""
         keys = self._usable_keys(provider, model_id)
         if not keys:
             return None
-        i = self._key_cursor[provider] % len(keys)
+        n = self._key_cursor[provider]
         self._key_cursor[provider] += 1
-        return keys[i]
+        order = keys[n % len(keys):] + keys[:n % len(keys)]
+        return min(order, key=lambda k: self._calls_today(f"{model_id}|{_fp(provider, k)}"))
 
-    def _cool(self, target: str, base_s: float) -> None:
+    def _key_label(self, provider: str, key: str) -> str:
+        keys = self.keys.get(provider, [])
+        return f" [key {keys.index(key) + 1}/{len(keys)}]" if len(keys) > 1 and key in keys else ""
+
+    def _cool(self, target: str, base_s: float, why: str = "") -> None:
         n = self.consecutive_failures[target] = self.consecutive_failures[target] + 1
         self.cooldown_until[target] = time.monotonic() + min(base_s * (2 ** (n - 1)), 1800)
+        if why:
+            self.cooldown_why[target] = why
+
+    def _pause(self, target: str, seconds: float, why: str) -> None:
+        self.cooldown_until[target] = time.monotonic() + seconds
+        self.cooldown_why[target] = why
 
     def _log_call(self, m: dict, ctx: dict, kind: str, outcome: str, reason: str, error: str,
                   resp: LLMResponse | None = None) -> None:
@@ -448,7 +592,16 @@ class Router:
             "cached_tokens": u.cache_read_input_tokens, "cost_usd": resp.cost_usd if resp else 0.0,
             "baseline_usd": baseline, "latency_ms": resp.latency_ms if resp else 0,
             "outcome": outcome, "reason": reason[:500], "error": error[:1000],
+            "key_fp": ctx.get("_key_fp", ""),
         })
+        if resp and outcome == "ok" and u.output_tokens >= 200 and resp.latency_ms > 0:
+            tps = u.output_tokens / (resp.latency_ms / 1000)
+            prev = self.observed_tps.get(m["id"])
+            self.observed_tps[m["id"]] = tps if prev is None else 0.7 * prev + 0.3 * tps
+        if ctx.get("_key_fp"):
+            with self.lock:
+                self._calls_today("")              # roll the day over first if needed
+                self._day_counts[f"{m['id']}|{ctx['_key_fp']}"] += 1
 
     def baseline_model_id(self) -> str:
         """The 'always use the strongest model' comparison point for savings."""
@@ -461,12 +614,48 @@ class Router:
             s = {d: self.stats(m["id"], d) for d in ("reasoning", "coding", "writing")}
             out.append({**{k: v for k, v in m.items()}, "available": ok, "status": why,
                         "keys": len(self.keys.get(m["provider"], [])),
+                        "keys_usable": len(self._usable_keys(m["provider"], m)),
+                        "observed_tps": round(self.observed_tps[m["id"]], 1) if m["id"] in self.observed_tps else None,
                         "observed": {d: {"successes": round(v[0], 1), "failures": round(v[1], 1)} for d, v in s.items()}})
+        return out
+
+    def key_status(self) -> list[dict]:
+        """Per provider, per key (account): health and today's use. Keys are shown only as a
+        short masked suffix."""
+        now = time.monotonic()
+        out = []
+        for prov, keys in self.keys.items():
+            p = self.providers_cfg.get(prov, {})
+            if p.get("api_style") == "scripted":
+                continue
+            models = [m for m in self.models if m["provider"] == prov]
+            rows = []
+            for i, k in enumerate(keys):
+                fp = _fp(prov, k)
+                blocked = {}
+                for m in models:
+                    b = self._key_block(prov, k, m)
+                    if b and m.get("enabled", True):
+                        blocked[m["id"]] = b
+                if fp in self.disabled_keys:
+                    state = "rejected"
+                elif self.no_credit_until.get(fp, 0) > now:
+                    state = "no credit (free models only)"
+                elif blocked and len(blocked) == sum(1 for m in models if m.get("enabled", True)):
+                    state = "all models limited"
+                else:
+                    state = "ok"
+                rows.append({"index": i + 1, "masked": "…" + k[-4:] if len(k) > 8 else "…",
+                             "state": state, "calls_today": sum(self._calls_today(f"{m['id']}|{fp}") for m in models),
+                             "limited_models": blocked})
+            out.append({"provider": prov, "key_env": p.get("key_env"), "keys": rows,
+                        "models": len(models), "enabled_models": sum(1 for m in models if m.get("enabled", True))})
         return out
 
 
 def _fp(provider: str, key: str) -> str:
-    return f"key:{provider}:{key[-6:]}"
+    """Stable, non-reversible id for a key (stored with each call to count per-account use)."""
+    return f"{provider}:{hashlib.sha256(key.encode()).hexdigest()[:10]}"
 
 
 def estimate_tokens(system: list[dict], tools: list[dict], messages: list[dict]) -> int:

@@ -20,6 +20,9 @@ from app.scripted import reset_once
 def org(tmp_path, monkeypatch):
     db.close_thread_connection()
     monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
+    monkeypatch.setattr(settings, "projects_dir", tmp_path / "projects")
+    monkeypatch.setattr(settings, "command_sandbox", "local")
+    monkeypatch.setattr(workspace, "_sandbox_mode", None)
     monkeypatch.setattr(settings, "llm_mode", "scripted")
     monkeypatch.setattr(settings, "max_parallel_runs", 3)
     db.init()
@@ -285,3 +288,147 @@ def test_live_view_states(org):
     control.set_agent_status("hr", "paused")
     assert {a["id"]: a for a in live()["agents"]}["hr"]["state"] == "paused"
     assert p["id"]
+
+
+def test_router_handles_credit_and_size_refusals(org, tmp_path):
+    path = _catalog(tmp_path, [_model("broke", 8.5, 0.1, 0.4, fail="no_credit", provider="broke-co"),
+                               _model("tight", 8.5, 0.11, 0.45, fail="afford"),
+                               _model("small-tier", 8.5, 0.105, 0.42, fail="too_large"),
+                               _model("backup", 9.0, 2, 10)])
+    data = json.loads(path.read_text())
+    data["providers"]["broke-co"] = {"api_style": "scripted", "keyless": True}   # its own account
+    path.write_text(json.dumps(data))
+    r = Router(path, env={})
+    set_router(r)
+    p = control.create_project(name="X", client_name="C", request="Build a todo app please. [no-questions]")
+    call = lambda: r.complete(system=[{"type": "text", "text": "s"}], tools=[], kind="backend",  # noqa: E731
+                              effort="medium", messages=[{"role": "user", "content": "YOUR TASK T-0001 (other, " + "x" * 4000}],
+                              routing={}, ctx={"project_id": p["id"]})
+    # "tight" can pay for a smaller reply: it is retried with fewer max_tokens and succeeds.
+    assert call().model_id == "tight"
+    # A provider with no credit is skipped until Refresh; the size cap is learned, not cooled.
+    ok, why = r.model_status(r.entry("broke"))
+    assert not ok and "out of credit" in why
+    small = next(x for x in r.rank(kind="backend", est_input_tokens=2000, escalation=0) if x["model_id"] == "small-tier")
+    assert not small["eligible"] and "too large" in small["why"]
+    fits = next(x for x in r.rank(kind="backend", est_input_tokens=200, escalation=0) if x["model_id"] == "small-tier")
+    assert fits["eligible"]
+    r.reload()
+    assert r.model_status(r.entry("broke"))[0]
+
+
+def test_compact_history_trims_old_turns_only():
+    from app.runtime import KEEP_RECENT_TURNS, compact_history
+    big = "x" * 5000
+    msgs = [{"role": "user", "content": [{"type": "text", "text": "PACKET " + big}]}]
+    for i in range(12):
+        msgs.append({"role": "assistant", "content": [{"type": "tool_use", "id": f"c{i}", "name": "write_file",
+                                                       "input": {"path": f"f{i}.py", "content": big}}]})
+        msgs.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"c{i}", "content": big}]})
+    out = compact_history(msgs)
+    assert len(out) == len(msgs) and out[0] is msgs[0]                       # packet untouched
+    assert out[-2 * KEEP_RECENT_TURNS:] == msgs[-2 * KEEP_RECENT_TURNS:]     # recent turns in full
+    assert len(out[1]["content"][0]["input"]["content"]) < 500               # old write trimmed
+    assert out[1]["content"][0]["input"]["path"] == "f0.py"
+    assert len(out[2]["content"][0]["content"]) < 800                        # old output trimmed
+    assert len(msgs[1]["content"][0]["input"]["content"]) == 5000            # persisted history unchanged
+    assert compact_history(msgs[:5]) == msgs[:5]                             # short runs are left alone
+
+
+def _keyed_router(tmp_path, env, models):
+    path = tmp_path / "keyed.json"
+    path.write_text(json.dumps({"providers": {"acme": {"api_style": "openai", "key_env": "ACME_KEY",
+                                                       "base_url": "https://acme.test/v1"}},
+                                "models": [{**_model(m.pop("id"), 8.5, 0, 0), "provider": "acme",
+                                            "free_tier": True, **m} for m in models]}))
+    return Router(path, env=env)
+
+
+class _FakeClient:
+    """Answers per key: a callable(key) that raises or returns."""
+    def __init__(self, key, behaviour, calls):
+        self.key, self.behaviour, self.calls = key, behaviour, calls
+
+    def complete(self, **kw):
+        from app.llm import Block, LLMResponse, Usage
+        self.calls.append(self.key)
+        err = self.behaviour(self.key)
+        if err:
+            raise err
+        return LLMResponse(content=[Block("text", text="ok")], stop_reason="end_turn", usage=Usage(10, 5))
+
+
+def _one_turn(r, p):
+    return r.complete(system=[{"type": "text", "text": "s"}], tools=[], kind="backend", effort="low",
+                      messages=[{"role": "user", "content": "go"}], routing={}, ctx={"project_id": p["id"]})
+
+
+def test_keys_load_from_lists_and_numbered_vars():
+    from app.router import keys_from_env
+    env = {"X_KEY": "a, b;c", "X_KEY_3": "d", "X_KEY_2": "b e", "X_KEYS": "nope"}
+    assert keys_from_env(env, "X_KEY") == ["a", "b", "c", "e", "d"]
+
+
+def test_rate_limits_are_per_key_and_load_spreads(org, tmp_path):
+    from app.llm import NoModelAvailable
+    r = _keyed_router(tmp_path, {"ACME_KEY": "k1,k2", "ACME_KEY_3": "k3"}, [{"id": "m", "rpd": 2}])
+    calls: list[str] = []
+    r._client = lambda m, key: _FakeClient(key, lambda k: None, calls)
+    set_router(r)
+    p = control.create_project(name="X", client_name="C", request="Build a todo app please. [no-questions]")
+    for _ in range(6):                      # a 2/day model gives 6/day with three accounts
+        _one_turn(r, p)
+    assert sorted(calls) == ["k1", "k1", "k2", "k2", "k3", "k3"]
+    ok, why = r.model_status(r.entry("m"))
+    assert not ok and "requests-per-day" in why
+    with pytest.raises(NoModelAvailable):
+        _one_turn(r, p)
+    # Counts survive a restart (they are rebuilt from the call log).
+    r2 = _keyed_router(tmp_path, {"ACME_KEY": "k1,k2,k3"}, [{"id": "m", "rpd": 2}])
+    assert not r2.model_status(r2.entry("m"))[0]
+
+
+def test_key_failures_move_to_the_next_key(org, tmp_path):
+    from app.llm import AuthFailed, OutOfCredit, RateLimited
+    r = _keyed_router(tmp_path, {"ACME_KEY": "k1,k2,k3,k4"}, [{"id": "m"}])
+    errors = {"k1": RateLimited("429 quota exceeded per day", quota=True),
+              "k2": AuthFailed("403 not allowed", 403),
+              "k3": OutOfCredit("402 add credits")}
+    calls: list[str] = []
+    r._client = lambda m, key: _FakeClient(key, lambda k: errors.get(k), calls)
+    set_router(r)
+    p = control.create_project(name="X", client_name="C", request="Build a todo app please. [no-questions]")
+    _one_turn(r, p)                          # one turn: three bad keys, then k4 answers
+    assert sorted(calls) == ["k1", "k2", "k3", "k4"] and calls[-1] == "k4"
+    assert r._usable_keys("acme", "m") == ["k4"]
+    ok, why = r.model_status(r.entry("m"))
+    assert ok and "1/4" in why
+    states = {k["index"]: k for k in r.key_status()[0]["keys"]}
+    assert "quota used up" in states[1]["limited_models"]["m"]
+    assert states[4]["state"] == "ok" and states[4]["calls_today"] == 1
+    # A 401 rejects the key for every model.
+    errors["k4"] = AuthFailed("401 bad key", 401)
+    with pytest.raises(Exception):
+        _one_turn(r, p)
+    assert r.key_status()[0]["keys"][3]["state"] == "rejected"
+
+
+def test_projects_get_named_folders(org, tmp_path):
+    p = control.create_project(name="Simple Todo!", client_name="C", request="Build a todo app please.")
+    assert p["workspace_dir"] == str((tmp_path / "projects" / "simple-todo").resolve())
+    workspace.write_file(p["id"], "app.py", "print('hi')")
+    assert (tmp_path / "projects" / "simple-todo" / "app.py").read_text() == "print('hi')"
+    # The same name again gets a numbered folder instead of mixing into the first one.
+    q = control.create_project(name="Simple Todo", client_name="C", request="Build a todo app please.")
+    assert q["workspace_dir"].endswith("simple-todo-2")
+    # A folder chosen in the form is used as given.
+    mine = tmp_path / "elsewhere" / "shop"
+    r = control.create_project(name="Shop", client_name="C", request="Build a shop app please.", directory=str(mine))
+    assert r["workspace_dir"] == str(mine.resolve()) and mine.is_dir()
+    # Never the app itself, a parent of it, or a system folder.
+    for bad in (str(BACKEND_DIR), str(BACKEND_DIR.parent.parent), "/etc/x", "~"):
+        with pytest.raises(workspace.WorkspaceError):
+            control.create_project(name="Bad", client_name="C", request="Build something bad.", directory=bad)
+    # Commands run in the project folder, with tool caches kept out of it.
+    out = workspace.run_command(p["id"], "python app.py")
+    assert out["exit_code"] == 0 and "hi" in out["output"]

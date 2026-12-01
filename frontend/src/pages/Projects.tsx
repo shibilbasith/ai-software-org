@@ -10,14 +10,19 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { useProjects } from "@/hooks/queries";
+import { useProjects, useStatus } from "@/hooks/queries";
 import { useAction } from "@/hooks/useAction";
 import { api } from "@/lib/api";
 import { ago, dateTime, humanize, pct, usd } from "@/lib/format";
 
+function slug(name: string) {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "project-name";
+}
+
 function NewProject({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const nav = useNavigate();
-  const [f, setF] = useState({ name: "", client_name: "", client_contact: "", request: "", budget: "" });
+  const status = useStatus();
+  const [f, setF] = useState({ name: "", client_name: "", client_contact: "", request: "", budget: "", directory: "" });
   const create = useAction(
     () =>
       api.createProject({
@@ -26,8 +31,9 @@ function NewProject({ open, onOpenChange }: { open: boolean; onOpenChange: (o: b
         client_contact: f.client_contact.trim(),
         request: f.request.trim(),
         budget_usd: f.budget ? Number(f.budget) : null,
+        directory: f.directory.trim(),
       }),
-    (p) => `Project ${p.id} created — the PM is starting intake`,
+    (p) => `Project ${p.id} created in ${p.workspace_dir} — the PM is starting intake`,
   );
   const valid = f.name.trim() && f.client_name.trim() && f.request.trim().length >= 10 && (!f.budget || Number(f.budget) > 0);
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setF((x) => ({ ...x, [k]: e.target.value }));
@@ -49,7 +55,7 @@ function NewProject({ open, onOpenChange }: { open: boolean; onOpenChange: (o: b
             try {
               const p = await create.run();
               onOpenChange(false);
-              setF({ name: "", client_name: "", client_contact: "", request: "", budget: "" });
+              setF({ name: "", client_name: "", client_contact: "", request: "", budget: "", directory: "" });
               nav(`/projects/${p.id}`);
             } catch {
               /* toasted */
@@ -73,6 +79,19 @@ function NewProject({ open, onOpenChange }: { open: boolean; onOpenChange: (o: b
               <Label htmlFor="np-budget">AI budget, USD (optional)</Label>
               <Input id="np-budget" type="number" min="0" step="1" value={f.budget} onChange={set("budget")} placeholder="Default from config" />
             </div>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="np-dir">Code folder (optional)</Label>
+            <Input
+              id="np-dir"
+              className="font-mono text-[12.5px]"
+              value={f.directory}
+              onChange={set("directory")}
+              placeholder={`${status.data?.projects_dir ?? "~/AI-Projects"}/${slug(f.name)}`}
+            />
+            <span className="text-[11.5px] text-muted-foreground">
+              Where the team writes the code on this machine. Leave empty for the folder shown; an existing folder is worked on in place.
+            </span>
           </div>
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="np-request">Client request</Label>

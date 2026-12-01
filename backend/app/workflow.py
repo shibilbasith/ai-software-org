@@ -417,7 +417,12 @@ def report_defect(qa_task: dict, *, title: str, assignee: str, severity: str, de
 
 def escalate_to_pm(t: dict, reason: str) -> None:
     pid = t["project_id"]
-    owner = "ceo" if t["assignee"] == "pm" or t["kind"] == "blocker_resolution" else "pm"
+    if t["kind"] == "blocker_resolution":
+        # Never open a blocker task for a blocker task: each would get a fresh parent,
+        # dodge max_blocker_resolutions and chain forever. The human was already told.
+        db.audit("system", "escalate.human", project_id=pid, task_id=t["id"], mode="system", details=reason[:500])
+        return
+    owner = "ceo" if t["assignee"] == "pm" else "pm"
     existing = db.q1("SELECT id FROM tasks WHERE kind = 'blocker_resolution' AND parent_id = ? AND status NOT IN "
                      "('completed','cancelled')", (t["id"],))
     if existing:
@@ -445,6 +450,24 @@ def escalate_to_pm(t: dict, reason: str) -> None:
         deliverables=[], completion_criteria=["The blocked task is unblocked, reassigned or cancelled"])
     notify(pid, "system", owner, f"Blocker on {t['id']}", reason, kind="escalation", task_id=t["id"])
     notify(pid, "system", "human", f"Escalation: {t['id']} is blocked", reason, kind="escalation", task_id=t["id"])
+
+
+def models_unavailable(t: dict, error: str) -> None:
+    """No model could serve the run. Requeue the task untouched and pause the project
+    until a human fixes keys or waits out the rate limits, then resumes it."""
+    pid = t["project_id"]
+    tasks.transition(t["id"], "assigned", "system", f"no model available; requeued: {error[:200]}")
+    p = project(pid)
+    if p["paused"]:
+        return                            # another run already paused it and told the human
+    set_project(pid, "system", paused=1,
+                pause_reason="No AI model is reachable (missing API keys or every provider rate-limited). "
+                             "Check the Model Router page, then resume the project.")
+    notify(pid, "system", "human", f"{pid} paused: no AI model available",
+           f"Work on {p['name']} is paused because no model could serve {t['id']}.\nLast error: {error[:1000]}\n"
+           "Add or fix API keys (then restart the backend or press Refresh on the Model Router page), or wait for "
+           "rate limits to reset, then resume the project.", kind="escalation", task_id=t["id"])
+    db.audit("system", "project.pause", project_id=pid, task_id=t["id"], mode="system", details=error[:500])
 
 
 def task_failed(t: dict, error: str) -> None:

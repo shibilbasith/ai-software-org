@@ -23,11 +23,16 @@ of a model, and the dashboard shows "Scripted demo — no AI" while it's on. It 
 whole organisation (routing, approvals, reviews, QA loops, real test runs, a real deployment),
 but the "work" is canned.
 
-**Strongly recommended before using real models:** `./sandbox/build.sh`. It builds the Docker
-image that agents' commands run in: no network, 1 GB memory, 1 CPU, read-only root, only the
-project workspace mounted. Once the image exists it is used automatically. Without it, commands
-run on your machine. An allowlist restricts which programs can start, but not what a script
-written by a model does once it runs. The dashboard header shows which sandbox is active.
+**Where projects go.** Each project's code is written to an ordinary folder on this machine:
+`~/AI-Projects/<project-name>/` by default (`PROJECTS_DIR` in `backend/.env` changes the parent),
+or any folder typed into the New Project form (an existing folder is worked on in place).
+
+**Where commands run.** By default agents' commands (`pytest`, `node`, `npm test` ...) run
+directly on this machine, in the project folder (`COMMAND_SANDBOX=local`). An allowlist
+restricts which programs can start, but not what a script written by a model does once it
+runs. For isolation set `COMMAND_SANDBOX=docker` after `./sandbox/build.sh`: no network, 1 GB
+memory, 1 CPU, read-only root, only the project folder mounted. The dashboard header shows which
+is active.
 
 Tests: `cd backend && .venv/bin/python -m pytest -q`. They include a full 8-stage project
 lifecycle against the scripted provider, and the provider adapters tested against a mocked
@@ -149,4 +154,4 @@ frontend/       supervision dashboard (React)
 sandbox/        Docker image for agents' commands
 ```
 
-Data (SQLite database, workspaces, releases, deployments) lives in `backend/data/`.
+Data (SQLite database, releases, deployments) lives in `backend/data/`; project code lives in each project's folder.

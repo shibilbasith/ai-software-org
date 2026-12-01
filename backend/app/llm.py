@@ -33,9 +33,12 @@ class LLMError(Exception):
 
 
 class RateLimited(LLMError):
-    def __init__(self, msg: str, retry_after: float = 0.0):
+    """`quota` is True when the key's quota for the period (usually the day) is used up,
+    as opposed to a short per-minute limit or a busy model."""
+    def __init__(self, msg: str, retry_after: float = 0.0, quota: bool = False):
         super().__init__(msg)
         self.retry_after = retry_after
+        self.quota = quota
 
 
 class Unavailable(LLMError):
@@ -43,12 +46,61 @@ class Unavailable(LLMError):
 
 
 class AuthFailed(LLMError):
-    """The key was rejected: disable that key."""
+    """The key was rejected. status 401: the key itself is bad (disable it); 403: the key
+    may not use this model (skip that model on that key only)."""
+    def __init__(self, msg: str, status: int = 401):
+        super().__init__(msg)
+        self.status = status
 
 
 class ModelRejected(LLMError):
     """The request was refused for this model (unknown model, unsupported
     feature, context too long). Another model may accept it."""
+
+
+class OutOfCredit(ModelRejected):
+    """The provider account cannot pay for the request. `affordable` is the
+    max_tokens it could still pay for, when the provider says so (OpenRouter)."""
+    def __init__(self, msg: str, affordable: int | None = None):
+        super().__init__(msg)
+        self.affordable = affordable
+
+
+class TooLarge(ModelRejected):
+    """The request is bigger than this model/account accepts (e.g. a tokens-per-minute
+    cap below the prompt size). `limit` is that size in input tokens, when stated."""
+    def __init__(self, msg: str, limit: int | None = None):
+        super().__init__(msg)
+        self.limit = limit
+
+
+NO_CREDIT_PHRASES = ("insufficient balance", "requires more credits", "balance is insufficient",
+                     "positive balance", "recharge", "add usage credits", "need a subscription",
+                     "no resource package", "billing_no_api_budget", "payment_method_required",
+                     "payment method required", "credit balance is too low")
+QUOTA_PHRASES = ("quota", "per day", "per-day", "perday", "daily", "free-models-per-day", "neurons")
+
+
+def is_no_credit(text: str) -> bool:
+    low = text.lower()
+    return any(p in low for p in NO_CREDIT_PHRASES)
+
+
+def is_quota_exhausted(text: str) -> bool:
+    low = text.lower()
+    return any(p in low for p in QUOTA_PHRASES)
+
+
+def classify_rejection(status: int, text: str) -> ModelRejected:
+    """Turn a 4xx refusal into the most specific error the router can act on."""
+    low = text.lower()
+    if status == 402 or is_no_credit(text):
+        m = re.search(r"can only afford (\d+)", text)
+        return OutOfCredit(f"{status}: {text[:500]}", int(m.group(1)) if m else None)
+    if status == 413 or "tokens per minute" in low or "request too large" in low:
+        m = re.search(r"limit[:\s]+(\d+)", text, re.I)
+        return TooLarge(f"{status}: {text[:500]}", int(m.group(1)) if m else None)
+    return ModelRejected(f"{status}: {text[:500]}")
 
 
 class NoModelAvailable(LLMError):
@@ -175,15 +227,18 @@ class AnthropicProvider:
                 log.warning("unparseable tool input from %s: %s", e["id"], ex)
                 continue
             except anthropic.AuthenticationError as ex:
-                raise AuthFailed(ex.message) from ex
+                raise AuthFailed(ex.message, 401) from ex
             except anthropic.RateLimitError as ex:
-                raise RateLimited(ex.message, float(ex.response.headers.get("retry-after", "0") or 0)) from ex
+                raise RateLimited(ex.message, float(ex.response.headers.get("retry-after", "0") or 0),
+                                  quota=is_quota_exhausted(str(ex.message))) from ex
             except (anthropic.BadRequestError, anthropic.NotFoundError, anthropic.PermissionDeniedError) as ex:
+                if is_no_credit(str(ex.message)):
+                    raise OutOfCredit(f"{type(ex).__name__}: {ex.message}") from ex
                 raise ModelRejected(f"{type(ex).__name__}: {ex.message}") from ex
             except anthropic.APIStatusError as ex:
                 if ex.status_code >= 500 or ex.status_code == 408:
                     raise Unavailable(f"HTTP {ex.status_code}: {ex.message}") from ex
-                raise ModelRejected(f"HTTP {ex.status_code}: {ex.message}") from ex
+                raise classify_rejection(ex.status_code, str(ex.message)) from ex
             except anthropic.APIConnectionError as ex:
                 raise Unavailable(f"connection: {ex}") from ex
         else:
@@ -318,18 +373,22 @@ class OpenAICompatProvider:
         except (httpx.TimeoutException, httpx.TransportError) as ex:
             raise Unavailable(f"{type(ex).__name__}: {ex}") from ex
         if r.status_code == 429:
+            if is_no_credit(r.text):          # z.ai reports an empty balance as a 429
+                raise OutOfCredit(f"429: {r.text[:500]}")
             ra = r.headers.get("retry-after", "0")
             try:
                 ra_s = float(ra)
             except ValueError:
                 ra_s = 0.0
-            raise RateLimited(f"429: {r.text[:300]}", ra_s)
+            raise RateLimited(f"429: {r.text[:300]}", ra_s, quota=is_quota_exhausted(r.text))
         if r.status_code in (401, 403):
-            raise AuthFailed(f"{r.status_code}: {r.text[:300]}")
+            if is_no_credit(r.text):
+                raise OutOfCredit(f"{r.status_code}: {r.text[:500]}")
+            raise AuthFailed(f"{r.status_code}: {r.text[:300]}", r.status_code)
         if r.status_code >= 500 or r.status_code == 408:
             raise Unavailable(f"{r.status_code}: {r.text[:300]}")
         if r.status_code >= 400:
-            raise ModelRejected(f"{r.status_code}: {r.text[:500]}")
+            raise classify_rejection(r.status_code, r.text)
         try:
             data = r.json()
             choice = data["choices"][0]
